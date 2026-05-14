@@ -5,6 +5,18 @@ const Store = require('electron-store');
 // 创建 store 实例
 const store = new Store();
 let mainWindow = null;
+let captureMode = true; // 默认开启
+let isWindows = process.platform === 'win32';
+let keyboardHook = null;
+
+// 加载键盘 hook 本地模块（仅 Windows）
+if (isWindows) {
+  try {
+    keyboardHook = require('./src/keyboard_hook');
+  } catch (e) {
+    console.error('无法加载键盘 hook 模块:', e);
+  }
+}
 
 function encryptCredentials(password) {
   return safeStorage.encryptString(password).toString('base64');
@@ -17,6 +29,46 @@ function decryptCredentials(encryptedPassword) {
     console.error('解密失败:', error);
     return '';
   }
+}
+
+function updateWindowTitle() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const prefix = captureMode ? '[KVM] ' : '';
+  try {
+    const currentTitle = mainWindow.webContents.getTitle();
+    // 去除旧的 [KVM] 前缀
+    const cleanTitle = currentTitle.replace(/^\[KVM\] /, '');
+    mainWindow.setTitle(prefix + cleanTitle);
+  } catch (e) {
+    // ignore
+  }
+}
+
+function onKeyEvent(evt) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+
+  const inputEvent = keyboardHook.toSendInputEvent(evt);
+  mainWindow.webContents.sendInputEvent(inputEvent);
+}
+
+function onModeChange(newMode) {
+  captureMode = newMode;
+  updateWindowTitle();
+}
+
+function setupKeyboardCapture() {
+  if (!keyboardHook) return;
+
+  keyboardHook.setCallback(onKeyEvent, onModeChange);
+  keyboardHook.setCaptureMode(captureMode);
+  keyboardHook.setActive(true);
+  keyboardHook.install();
+}
+
+function teardownKeyboardCapture() {
+  if (!keyboardHook) return;
+
+  keyboardHook.uninstall();
 }
 
 function createLoginWindow() {
@@ -65,7 +117,8 @@ function createMainWindow(ip, username, password) {
   mainWindow.setMenu(null)
   
   mainWindow.on('close', () => {
-    mainWindow.destroy()
+    teardownKeyboardCapture();
+    mainWindow.destroy();
   })
 
   mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
@@ -82,8 +135,33 @@ function createMainWindow(ip, username, password) {
     console.log('页面加载失败:', errorCode, errorDescription);
   });
 
+  // 窗口焦点变化时更新 hook 状态
+  mainWindow.on('focus', () => {
+    if (keyboardHook) {
+      keyboardHook.setActive(true);
+    }
+    updateWindowTitle();
+  });
+
+  mainWindow.on('blur', () => {
+    if (keyboardHook) {
+      keyboardHook.setActive(false);
+    }
+    updateWindowTitle();
+  });
+
+  // 标题更新
+  mainWindow.webContents.on('page-title-updated', (event, title) => {
+    updateWindowTitle();
+  });
+
   mainWindow.webContents.on('did-finish-load', () => {
     console.log('页面加载完成');
+    
+    // 启动键盘捕获
+    captureMode = true; // 默认开启
+    setupKeyboardCapture();
+    updateWindowTitle();
     
     // 检查是否在登录页面
     const checkAndLogin = `
@@ -166,6 +244,7 @@ app.whenReady().then(() => {
 })
 
 app.on('window-all-closed', function () {
+  teardownKeyboardCapture();
   process.exit(0);
 })
 
